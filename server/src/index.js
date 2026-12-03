@@ -330,27 +330,48 @@ app.post('/api/dev/toggle-fast-automod', (req, res) => {
 io.on('connection', (socket) => {
   console.log(`[Socket] Connected: ${socket.id}`);
 
-  // User Authentication Handshake
-  socket.on('auth:register', (clientUser) => {
-    if (!clientUser || !clientUser.email) return;
+  function ensureSocketUser(clientUser) {
+    const mappedId = store.socketToUser.get(socket.id);
+    if (mappedId) {
+      const existingMapped = store.getUser(mappedId);
+      if (existingMapped) {
+        existingMapped.socketId = socket.id;
+        existingMapped.status = 'online';
+        existingMapped.lastActive = Date.now();
+        return existingMapped;
+      }
+    }
 
-    let existing = store.getUserByEmail(clientUser.email);
-    const assignedRole = resolveUserRole(clientUser.email, existing);
+    if (!clientUser) return null;
+
+    const cleanEmail = (clientUser.email || '').trim().toLowerCase();
+    const existing = cleanEmail ? store.getUserByEmail(cleanEmail) : store.getUser(clientUser.id || clientUser.uid);
+    const assignedRole = resolveUserRole(cleanEmail, existing);
 
     const user = {
-      id: existing ? existing.id : (clientUser.id || clientUser.uid || `u_${Date.now()}`),
-      email: clientUser.email.trim().toLowerCase(),
-      displayName: clientUser.displayName || 'Stranger',
-      photoURL: clientUser.photoURL || `https://api.dicebear.com/7.x/bottts/svg?seed=${clientUser.displayName || 'stranger'}`,
+      id: existing ? existing.id : (clientUser.id || clientUser.uid || `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
+      email: cleanEmail || `${clientUser.id || socket.id}@strangerverse.io`,
+      displayName: clientUser.displayName || existing?.displayName || 'Stranger',
+      photoURL: clientUser.photoURL || existing?.photoURL || `https://api.dicebear.com/7.x/bottts/svg?seed=${clientUser.displayName || 'stranger'}`,
       role: assignedRole,
       status: 'online',
       socketId: socket.id,
+      isBanned: existing?.isBanned || false,
+      isSuspended: existing?.isSuspended || false,
       registeredAt: existing ? existing.registeredAt : Date.now(),
       lastActive: Date.now()
     };
 
     store.saveUser(user);
     store.socketToUser.set(socket.id, user.id);
+    return user;
+  }
+
+  // User Authentication Handshake
+  socket.on('auth:register', (clientUser) => {
+    if (!clientUser || !clientUser.email) return;
+    const user = ensureSocketUser(clientUser);
+    if (!user) return;
 
     socket.emit('auth:verified', user);
     io.emit('users:count', store.getAllUsers().filter(u => u.status === 'online').length);
@@ -360,13 +381,16 @@ io.on('connection', (socket) => {
   // 1-ON-1 RANDOM STRANGER VOICE CHAT
   // ------------------------------------------
   socket.on('voice:join-queue', (userData) => {
-    const userId = store.socketToUser.get(socket.id) || userData.id;
-    const user = store.getUser(userId) || userData;
+    const user = ensureSocketUser(userData);
+    if (!user) return;
+    const userId = user.id;
 
-    // Remove from existing queue if already present
-    store.voiceQueue = store.voiceQueue.filter(entry => entry.socketId !== socket.id && entry.userId !== userId);
+    // Remove stale/disconnected entries and self from queue
+    store.voiceQueue = store.voiceQueue.filter(
+      entry => entry.socketId !== socket.id && entry.userId !== userId && io.sockets.sockets.has(entry.socketId)
+    );
 
-    // Check if another stranger is waiting
+    // Check if another live stranger is waiting
     if (store.voiceQueue.length > 0) {
       const peer = store.voiceQueue.shift();
       const sessionId = `vcall_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
@@ -407,19 +431,25 @@ io.on('connection', (socket) => {
     io.to(recipientSocket).emit('voice:signal', { sessionId, signal });
   });
 
-  socket.on('voice:leave', ({ sessionId }) => {
-    cleanup1on1Session(sessionId, socket.id, 'voice');
+  socket.on('voice:leave', ({ sessionId } = {}) => {
+    store.voiceQueue = store.voiceQueue.filter(entry => entry.socketId !== socket.id);
+    if (sessionId) {
+      cleanup1on1Session(sessionId, socket.id, 'voice');
+    }
   });
 
   // ------------------------------------------
   // 1-ON-1 RANDOM STRANGER TEXT CHAT
   // ------------------------------------------
   socket.on('text:join-queue', (userData) => {
-    const userId = store.socketToUser.get(socket.id) || userData.id;
-    const user = store.getUser(userId) || userData;
+    const user = ensureSocketUser(userData);
+    if (!user) return;
+    const userId = user.id;
 
-    // Filter out if already in queue
-    store.textQueue = store.textQueue.filter(entry => entry.socketId !== socket.id && entry.userId !== userId);
+    // Filter out stale/disconnected entries and self
+    store.textQueue = store.textQueue.filter(
+      entry => entry.socketId !== socket.id && entry.userId !== userId && io.sockets.sockets.has(entry.socketId)
+    );
 
     if (store.textQueue.length > 0) {
       const peer = store.textQueue.shift();
@@ -472,8 +502,11 @@ io.on('connection', (socket) => {
     io.to(targetSocket).emit('text:typing', { isTyping });
   });
 
-  socket.on('text:leave', ({ sessionId }) => {
-    cleanup1on1Session(sessionId, socket.id, 'text');
+  socket.on('text:leave', ({ sessionId } = {}) => {
+    store.textQueue = store.textQueue.filter(entry => entry.socketId !== socket.id);
+    if (sessionId) {
+      cleanup1on1Session(sessionId, socket.id, 'text');
+    }
   });
 
   function cleanup1on1Session(sessionId, leavingSocketId, type) {
@@ -496,8 +529,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('junction:join', ({ districtId, user: clientUser }) => {
-    const userId = store.socketToUser.get(socket.id) || clientUser.id;
-    const user = store.getUser(userId) || clientUser;
+    const user = ensureSocketUser(clientUser);
 
     if (!user || user.isBanned) {
       return socket.emit('junction:join-error', { error: 'Your account is currently restricted from joining junctions.' });

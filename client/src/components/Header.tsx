@@ -14,7 +14,7 @@ import {
   Users
 } from 'lucide-react';
 import { User, Role } from '../types';
-import { socket } from '../services/socket';
+import { socket, socketService, SocketStatus } from '../services/socket';
 
 interface HeaderProps {
   user: User | null;
@@ -33,13 +33,16 @@ export const Header: React.FC<HeaderProps> = ({
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [onlineCount, setOnlineCount] = useState<number>(1);
+  const [socketStatus, setSocketStatus] = useState<SocketStatus>(socketService.getStatus());
 
   useEffect(() => {
+    const unsubscribe = socketService.subscribeStatus((s) => setSocketStatus(s));
     socket.on('users:count', (count: number) => {
       setOnlineCount(Math.max(1, count));
     });
 
     return () => {
+      unsubscribe();
       socket.off('users:count');
     };
   }, []);
@@ -107,11 +110,18 @@ export const Header: React.FC<HeaderProps> = ({
                 <span className="font-display font-extrabold text-xl sm:text-2xl tracking-wider bg-clip-text text-transparent bg-gradient-to-r from-cyan-400 via-purple-300 to-pink-500">
                   STRANGERVERSE
                 </span>
-                <span className="hidden sm:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping"></span>
-                  <Users className="w-3 h-3" />
-                  {onlineCount} Online
-                </span>
+                {socketStatus === 'CONNECTED' ? (
+                  <span className="hidden sm:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping"></span>
+                    <Users className="w-3 h-3" />
+                    {onlineCount} Online
+                  </span>
+                ) : (
+                  <span className="hidden sm:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/10 text-amber-400 border border-amber-500/20">
+                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse"></span>
+                    {socketStatus === 'CONNECTING' ? 'Connecting...' : 'Reconnecting...'}
+                  </span>
+                )}
               </div>
               <p className="text-[10px] sm:text-xs text-slate-400 font-medium tracking-tight hidden sm:block">
                 Meet Strangers. Connect Locally. Play Together.

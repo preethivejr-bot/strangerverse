@@ -3,13 +3,14 @@
 # ========================================================
 services:
   - type: web
-    name: strangerverse-backend
+    name: strangerverse-live-backend
     runtime: node
     plan: free
     region: singapore
     rootDir: server
     buildCommand: npm install
     startCommand: node src/index.js
+    healthCheckPath: /health
     envVars:
       - key: NODE_ENV
         value: production

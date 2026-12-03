@@ -104,7 +104,8 @@ export class WebRTCManager {
   // 1-ON-1 RANDOM STRANGER VOICE CHAT
   // ----------------------------------------------------
   async init1on1PeerConnection(sessionId: string, isInitiator: boolean) {
-    this.cleanupPeerConnection();
+    // Preserve any signals that arrived while awaiting getUserMedia()
+    this.cleanupPeerConnection(true);
 
     this.peerConnection = new RTCPeerConnection(PRODUCTION_ICE_SERVERS);
     this.pendingIceCandidates = [];
@@ -137,15 +138,25 @@ export class WebRTCManager {
       }
     };
 
-    // Connection state logging & callback
+    // Connection state logging & callback (including ICE fallback for Safari/mobile)
     this.peerConnection.onconnectionstatechange = () => {
       if (this.peerConnection && this.onConnectionStateChange) {
         this.onConnectionStateChange(this.peerConnection.connectionState);
       }
     };
 
+    this.peerConnection.oniceconnectionstatechange = () => {
+      if (!this.peerConnection || !this.onConnectionStateChange) return;
+      const iceState = this.peerConnection.iceConnectionState;
+      if (iceState === 'connected' || iceState === 'completed') {
+        this.onConnectionStateChange('connected');
+      } else if (iceState === 'failed') {
+        this.onConnectionStateChange('failed');
+      }
+    };
+
     // Process any signals that arrived while connection was initializing
-    const queued = [...this.pendingSignals];
+    const queued = this.pendingSignals.filter(item => item.sessionId === sessionId);
     this.pendingSignals = [];
     for (const item of queued) {
       await this.handleSignal(item.signal, item.sessionId);
@@ -288,6 +299,14 @@ export class WebRTCManager {
 
     try {
       if (signal.type === 'offer' && signal.sdp) {
+        // Resolve simultaneous offer glare deterministically using socket ID comparison
+        if (pc.signalingState !== 'stable') {
+          const isPolite = (socket.id || '') < senderSocketId;
+          if (!isPolite) {
+            return; // Ignore incoming offer; remote polite peer will accept ours
+          }
+          await pc.setLocalDescription({ type: 'rollback' });
+        }
         await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
 
         const pending = this.junctionPendingCandidates.get(senderSocketId) || [];
@@ -333,14 +352,18 @@ export class WebRTCManager {
     }
   }
 
-  cleanupPeerConnection() {
+  cleanupPeerConnection(preservePendingSignals = false) {
     if (this.peerConnection) {
       this.peerConnection.onicecandidate = null;
       this.peerConnection.ontrack = null;
+      this.peerConnection.oniceconnectionstatechange = null;
+      this.peerConnection.onconnectionstatechange = null;
       this.peerConnection.close();
       this.peerConnection = null;
     }
-    this.pendingSignals = [];
+    if (!preservePendingSignals) {
+      this.pendingSignals = [];
+    }
     this.pendingIceCandidates = [];
   }
 

@@ -62,10 +62,12 @@ export const JunctionsView: React.FC<JunctionsViewProps> = ({
     // Request fresh state via socket
     socket.emit('junctions:get-all');
 
-    // Also re-request when socket connects or reconnects
-    socket.on('connect', () => {
+    const handleConnect = () => {
       socket.emit('junctions:get-all');
-    });
+    };
+
+    // Also re-request when socket connects or reconnects
+    socket.on('connect', handleConnect);
 
     socket.on('junction:join-error', (data: { error: string }) => {
       setErrorMessage(data.error);
@@ -73,6 +75,7 @@ export const JunctionsView: React.FC<JunctionsViewProps> = ({
     });
 
     return () => {
+      socket.off('connect', handleConnect);
       socket.off('junctions:updated', handleJunctionsUpdate);
       socket.off('junction:join-error');
     };

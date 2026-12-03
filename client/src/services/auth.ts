@@ -46,6 +46,13 @@ class AuthService {
       }
     }
 
+    // Re-register user identity on every socket connection / reconnection
+    socket.on('connect', () => {
+      if (this.currentUser) {
+        socket.emit('auth:register', this.currentUser);
+      }
+    });
+
     // Listen for socket role updates
     socket.on('user:role-updated', (data: { userId: string; newRole: Role; isBanned: boolean; isSuspended: boolean }) => {
       if (this.currentUser && this.currentUser.id === data.userId) {

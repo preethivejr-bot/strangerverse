@@ -13,7 +13,7 @@ import {
   UserCheck
 } from 'lucide-react';
 import { User } from '../types';
-import { socket } from '../services/socket';
+import { socket, socketService, SocketStatus } from '../services/socket';
 import { webrtcManager } from '../services/webrtc';
 import { sound } from '../services/sound';
 import { ReportModal } from '../components/ReportModal';
@@ -34,15 +34,21 @@ export const VoiceChatView: React.FC<VoiceChatViewProps> = ({ user, onOpenAuth }
   const [callDuration, setCallDuration] = useState<number>(0);
   const [statusMessage, setStatusMessage] = useState<string>('Ready to meet random voice strangers.');
   const [reportModalOpen, setReportModalOpen] = useState(false);
+  const [socketStatus, setSocketStatus] = useState<SocketStatus>(socketService.getStatus());
+  const [audioBlocked, setAudioBlocked] = useState(false);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
   const statusRef = useRef(status);
   const isMutedRef = useRef(isMuted);
+  const sessionIdRef = useRef<string | null>(null);
+  const userRef = useRef<User | null>(user);
 
   useEffect(() => {
     statusRef.current = status;
     isMutedRef.current = isMuted;
-  }, [status, isMuted]);
+    sessionIdRef.current = sessionId;
+    userRef.current = user;
+  }, [status, isMuted, sessionId, user]);
 
   // Timer for active call
   useEffect(() => {
@@ -74,9 +80,12 @@ export const VoiceChatView: React.FC<VoiceChatViewProps> = ({ user, onOpenAuth }
         remoteAudioRef.current.srcObject = stream;
         remoteAudioRef.current.volume = 1.0;
         remoteAudioRef.current.muted = false;
-        remoteAudioRef.current.play().catch(e => {
-          console.warn('[WebRTC] Audio play retry/prompt:', e);
-        });
+        remoteAudioRef.current.play()
+          .then(() => setAudioBlocked(false))
+          .catch(e => {
+            console.warn('[WebRTC] Audio play retry/prompt:', e);
+            setAudioBlocked(true);
+          });
       }
     };
 
@@ -88,9 +97,11 @@ export const VoiceChatView: React.FC<VoiceChatViewProps> = ({ user, onOpenAuth }
         sound.playMatchSuccess();
         if (remoteAudioRef.current && remoteStreamRef.current) {
           remoteAudioRef.current.srcObject = remoteStreamRef.current;
-          remoteAudioRef.current.play().catch(() => {});
+          remoteAudioRef.current.play()
+            .then(() => setAudioBlocked(false))
+            .catch(() => setAudioBlocked(true));
         }
-      } else if (state === 'failed' || state === 'disconnected') {
+      } else if (state === 'failed' || state === 'closed') {
         handleStrangerLeft('Voice connection interrupted.');
       }
     };
@@ -104,6 +115,16 @@ export const VoiceChatView: React.FC<VoiceChatViewProps> = ({ user, onOpenAuth }
 
   // Socket event listeners for 1-on-1 voice
   useEffect(() => {
+    const unsubStatus = socketService.subscribeStatus((s) => setSocketStatus(s));
+
+    const handleConnect = () => {
+      if (statusRef.current === 'SEARCHING' && userRef.current) {
+        socket.emit('voice:join-queue', userRef.current);
+      }
+    };
+
+    socket.on('connect', handleConnect);
+
     socket.on('voice:searching', (data: { status: string }) => {
       setStatus('SEARCHING');
       setStatusMessage(data.status || 'Searching for a stranger with mic active...');
@@ -133,17 +154,38 @@ export const VoiceChatView: React.FC<VoiceChatViewProps> = ({ user, onOpenAuth }
     });
 
     return () => {
+      unsubStatus();
+      socket.off('connect', handleConnect);
       socket.off('voice:searching');
       socket.off('voice:matched');
       socket.off('voice:signal');
       socket.off('voice:stranger-disconnected');
+      if (statusRef.current === 'SEARCHING' || statusRef.current === 'CONNECTING' || statusRef.current === 'CONNECTED' || sessionIdRef.current) {
+        socket.emit('voice:leave', { sessionId: sessionIdRef.current });
+      }
+      webrtcManager.cleanupPeerConnection();
     };
   }, []);
 
   const handleStrangerLeft = (msg: string) => {
     setStatus('DISCONNECTED');
+    setSessionId(null);
+    setAudioBlocked(false);
     setStatusMessage(msg);
     webrtcManager.cleanupPeerConnection();
+  };
+
+  const handleEnableRemoteAudio = () => {
+    if (remoteAudioRef.current) {
+      if (remoteStreamRef.current) {
+        remoteAudioRef.current.srcObject = remoteStreamRef.current;
+      }
+      remoteAudioRef.current.volume = 1.0;
+      remoteAudioRef.current.muted = false;
+      remoteAudioRef.current.play()
+        .then(() => setAudioBlocked(false))
+        .catch(() => {});
+    }
   };
 
   const startVoiceSearch = async () => {
@@ -154,9 +196,16 @@ export const VoiceChatView: React.FC<VoiceChatViewProps> = ({ user, onOpenAuth }
 
     try {
       setStatus('SEARCHING');
-      setStatusMessage('Acquiring microphone & entering matchmaking pool...');
+      setAudioBlocked(false);
+      setStatusMessage(
+        socket.connected
+          ? 'Acquiring microphone & entering matchmaking pool...'
+          : 'Connecting to voice matchmaking server...'
+      );
       await webrtcManager.requestMicrophone();
-      socket.emit('voice:join-queue', user);
+      if (socket.connected) {
+        socket.emit('voice:join-queue', user);
+      }
     } catch (e) {
       setStatus('IDLE');
       setStatusMessage('Microphone access required to join voice chat.');
@@ -167,19 +216,19 @@ export const VoiceChatView: React.FC<VoiceChatViewProps> = ({ user, onOpenAuth }
     if (sessionId) {
       socket.emit('voice:leave', { sessionId });
     }
+    setSessionId(null);
     webrtcManager.cleanupPeerConnection();
     setStranger(null);
     startVoiceSearch();
   };
 
   const handleDisconnect = () => {
-    if (sessionId) {
-      socket.emit('voice:leave', { sessionId });
-    }
+    socket.emit('voice:leave', { sessionId });
     webrtcManager.cleanupPeerConnection();
     setStatus('IDLE');
     setStranger(null);
     setSessionId(null);
+    setAudioBlocked(false);
     setStatusMessage('Call ended. Click Start to match again.');
   };
 
@@ -260,9 +309,21 @@ export const VoiceChatView: React.FC<VoiceChatViewProps> = ({ user, onOpenAuth }
                 </div>
               </div>
               <div className="space-y-1">
-                <h4 className="text-base font-bold text-white">Scanning for Strangers...</h4>
-                <p className="text-xs text-slate-400">Waiting for next person with microphone enabled</p>
+                <h4 className="text-base font-bold text-white">
+                  {socketStatus === 'CONNECTED' ? 'Scanning for Strangers...' : 'Connecting to Voice Server...'}
+                </h4>
+                <p className="text-xs text-slate-400">
+                  {socketStatus === 'CONNECTED'
+                    ? 'Waiting for next person with microphone enabled'
+                    : 'Reconnecting to real-time matchmaking engine...'}
+                </p>
               </div>
+              <button
+                onClick={handleDisconnect}
+                className="px-5 py-2.5 rounded-xl text-xs font-semibold text-rose-300 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 transition-colors"
+              >
+                Cancel Search
+              </button>
             </div>
           )}
 
@@ -322,6 +383,16 @@ export const VoiceChatView: React.FC<VoiceChatViewProps> = ({ user, onOpenAuth }
               <p className="text-xs text-slate-300 font-medium text-center max-w-md">
                 {statusMessage}
               </p>
+
+              {audioBlocked && (
+                <button
+                  onClick={handleEnableRemoteAudio}
+                  className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-xs font-bold animate-pulse transition-all"
+                >
+                  <Volume2 className="w-4 h-4" />
+                  Tap to Enable Stranger&apos;s Speaker Audio
+                </button>
+              )}
 
               {/* Call Control Toolbar */}
               <div className="flex items-center gap-4 pt-4">

@@ -11,7 +11,7 @@ import {
   Users
 } from 'lucide-react';
 import { User, ChatMessage1on1 } from '../types';
-import { socket } from '../services/socket';
+import { socket, socketService, SocketStatus } from '../services/socket';
 import { sound } from '../services/sound';
 import { ReportModal } from '../components/ReportModal';
 
@@ -31,9 +31,19 @@ export const TextChatView: React.FC<TextChatViewProps> = ({ user, onOpenAuth }) 
   const [isStrangerTyping, setIsStrangerTyping] = useState(false);
   const [statusMessage, setStatusMessage] = useState('Ready to text strangers.');
   const [reportModalOpen, setReportModalOpen] = useState(false);
+  const [socketStatus, setSocketStatus] = useState<SocketStatus>(socketService.getStatus());
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const typingTimeoutRef = useRef<number | null>(null);
+  const sessionIdRef = useRef<string | null>(null);
+  const statusRef = useRef<ChatStatus>(status);
+  const userRef = useRef<User | null>(user);
+
+  useEffect(() => {
+    sessionIdRef.current = sessionId;
+    statusRef.current = status;
+    userRef.current = user;
+  }, [sessionId, status, user]);
 
   // Auto-scroll
   useEffect(() => {
@@ -41,6 +51,16 @@ export const TextChatView: React.FC<TextChatViewProps> = ({ user, onOpenAuth }) 
   }, [messages, isStrangerTyping]);
 
   useEffect(() => {
+    const unsubStatus = socketService.subscribeStatus((s) => setSocketStatus(s));
+
+    const handleConnect = () => {
+      if (statusRef.current === 'SEARCHING' && userRef.current) {
+        socket.emit('text:join-queue', userRef.current);
+      }
+    };
+
+    socket.on('connect', handleConnect);
+
     socket.on('text:searching', (data: { status: string }) => {
       setStatus('SEARCHING');
       setStatusMessage(data.status || 'Searching for an online stranger to chat...');
@@ -66,16 +86,22 @@ export const TextChatView: React.FC<TextChatViewProps> = ({ user, onOpenAuth }) 
 
     socket.on('text:stranger-disconnected', (data: { message: string }) => {
       setStatus('DISCONNECTED');
+      setSessionId(null);
       setStatusMessage(data.message || 'Stranger has disconnected.');
       setIsStrangerTyping(false);
     });
 
     return () => {
+      unsubStatus();
+      socket.off('connect', handleConnect);
       socket.off('text:searching');
       socket.off('text:matched');
       socket.off('text:message');
       socket.off('text:typing');
       socket.off('text:stranger-disconnected');
+      if (statusRef.current === 'SEARCHING' || sessionIdRef.current) {
+        socket.emit('text:leave', { sessionId: sessionIdRef.current });
+      }
     };
   }, []);
 
@@ -85,23 +111,28 @@ export const TextChatView: React.FC<TextChatViewProps> = ({ user, onOpenAuth }) 
       return;
     }
     setStatus('SEARCHING');
-    setStatusMessage('Searching for an online stranger to chat...');
+    setStatusMessage(
+      socketStatus === 'CONNECTED'
+        ? 'Searching for an online stranger to chat...'
+        : 'Connecting to matchmaking server...'
+    );
     setMessages([]);
     setStranger(null);
-    socket.emit('text:join-queue', user);
+    if (socket.connected) {
+      socket.emit('text:join-queue', user);
+    }
   };
 
   const handleNextStranger = () => {
     if (sessionId) {
       socket.emit('text:leave', { sessionId });
     }
+    setSessionId(null);
     startTextSearch();
   };
 
   const handleDisconnect = () => {
-    if (sessionId) {
-      socket.emit('text:leave', { sessionId });
-    }
+    socket.emit('text:leave', { sessionId });
     setStatus('IDLE');
     setSessionId(null);
     setStranger(null);
@@ -247,7 +278,18 @@ export const TextChatView: React.FC<TextChatViewProps> = ({ user, onOpenAuth }) 
               <div className="w-14 h-14 rounded-2xl bg-purple-500/20 border border-purple-500/40 flex items-center justify-center text-purple-400 animate-spin">
                 <Sparkles className="w-7 h-7" />
               </div>
-              <p className="text-sm font-semibold text-white">Matching with an available stranger...</p>
+              <div className="space-y-1">
+                <p className="text-sm font-semibold text-white">
+                  {socketStatus === 'CONNECTED'
+                    ? 'Matching with an available stranger...'
+                    : 'Reconnecting to StrangerVerse real-time server...'}
+                </p>
+                {socketStatus !== 'CONNECTED' && (
+                  <p className="text-xs text-amber-400">
+                    Waiting for cloud server connection. Please keep this tab open.
+                  </p>
+                )}
+              </div>
             </div>
           )}
 

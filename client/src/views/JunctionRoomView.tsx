@@ -95,16 +95,26 @@ export const JunctionRoomView: React.FC<JunctionRoomViewProps> = ({
 
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
   const remoteAudiosRef = useRef<Map<string, HTMLAudioElement>>(new Map());
+  const isMicOnRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    isMicOnRef.current = isMicOn;
+  }, [isMicOn]);
 
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
 
   useEffect(() => {
-    // Join event
-    if (user) {
-      socket.emit('junction:join', { districtId, user });
-    }
+    const joinRoom = () => {
+      if (user) {
+        socket.emit('junction:join', { districtId, user });
+      }
+    };
+
+    // Initial join + automatic rejoin on reconnect
+    joinRoom();
+    socket.on('connect', joinRoom);
 
     socket.on('junction:joined-success', (data: {
       districtId: string;
@@ -139,13 +149,21 @@ export const JunctionRoomView: React.FC<JunctionRoomViewProps> = ({
 
     socket.on('junction:user-joined', (data: { participant: JunctionParticipant; message: string }) => {
       setParticipants(prev => {
-        if (prev.some(p => p.userId === data.participant.userId)) return prev;
+        const exists = prev.some(p => p.userId === data.participant.userId);
+        if (exists) {
+          return prev.map(p => p.userId === data.participant.userId ? data.participant : p);
+        }
         return [...prev, data.participant];
       });
       setMessages(prev => [
         ...prev,
         { id: `sys_${Date.now()}`, system: true, text: data.message, timestamp: Date.now() }
       ]);
+
+      // If our mic is currently active, initiate WebRTC audio mesh to the new participant
+      if (isMicOnRef.current && data.participant.socketId && data.participant.userId !== user?.id) {
+        webrtcManager.connectJunctionPeer(districtId, data.participant.socketId, true);
+      }
     });
 
     socket.on('junction:user-left', (data: { userId: string; username: string }) => {
@@ -233,6 +251,7 @@ export const JunctionRoomView: React.FC<JunctionRoomViewProps> = ({
     };
 
     return () => {
+      socket.off('connect', joinRoom);
       socket.off('junction:joined-success');
       socket.off('junction:user-joined');
       socket.off('junction:user-left');
@@ -244,6 +263,13 @@ export const JunctionRoomView: React.FC<JunctionRoomViewProps> = ({
       socket.off('junction:user-mute-toggled');
       socket.off('junction:voice-signal');
       socket.off('game:updated');
+      socket.emit('junction:leave', { districtId });
+      remoteAudiosRef.current.forEach(el => {
+        el.pause();
+        el.srcObject = null;
+      });
+      remoteAudiosRef.current.clear();
+      webrtcManager.cleanupJunctionMesh();
     };
   }, [districtId, user]);
 
@@ -278,9 +304,17 @@ export const JunctionRoomView: React.FC<JunctionRoomViewProps> = ({
   };
 
   const toggleLocalMute = (userId: string) => {
+    const nextMuted = !localMutedUsers[userId];
+    const target = participants.find(p => p.userId === userId);
+    if (target?.socketId) {
+      const audioEl = remoteAudiosRef.current.get(target.socketId);
+      if (audioEl) {
+        audioEl.muted = nextMuted;
+      }
+    }
     setLocalMutedUsers(prev => ({
       ...prev,
-      [userId]: !prev[userId]
+      [userId]: nextMuted
     }));
   };
 
